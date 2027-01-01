@@ -10,7 +10,9 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <nx/runtime.h>
 
@@ -23,6 +25,62 @@
 namespace nx::p5r_ach {
 
 namespace {
+
+
+static void apply_mod_string_patches(uint64_t main_base, uint64_t text_size) {
+    const char* path = "/storage/emulated/0/Persona 5 Royal/mods/translation/strings.tsv";
+    FILE* fp = std::fopen(path, "rb");
+    if (!fp) return;
+    uint8_t* start = reinterpret_cast<uint8_t*>(main_base + text_size);
+    uintptr_t region_end = main_base + text_size;
+    if (FILE* mf = std::fopen("/proc/self/maps", "r")) {
+        char ml[512];
+        while (std::fgets(ml, sizeof(ml), mf)) {
+            unsigned long long a = 0, b = 0;
+            char perms[8] = {};
+            if (std::sscanf(ml, "%llx-%llx %4s", &a, &b, perms) == 3 && perms[0] == 'r') {
+                if (a <= region_end && b > region_end && (b - main_base) <= 0x06000000ull) {
+                    region_end = static_cast<uintptr_t>(b);
+                }
+            }
+        }
+        std::fclose(mf);
+    }
+    const size_t scan_len = region_end > (main_base + text_size) ? static_cast<size_t>(region_end - (main_base + text_size)) : 0;
+    const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    char line[2048];
+    int total_hits = 0;
+    while (std::fgets(line, sizeof(line), fp)) {
+        size_t len = std::strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0 || line[0] == '#') continue;
+        char* tab = std::strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        const char* src_s = line;
+        const char* dst_s = tab + 1;
+        size_t slen = std::strlen(src_s);
+        size_t dlen = std::strlen(dst_s);
+        if (slen == 0 || dlen > slen) continue;
+        for (size_t off = 0; off + slen + 1 <= scan_len; ) {
+            uint8_t* hit = static_cast<uint8_t*>(std::memchr(start + off, src_s[0], scan_len - off - slen));
+            if (!hit) break;
+            off = static_cast<size_t>(hit - start);
+            if (std::memcmp(hit, src_s, slen + 1) == 0) {
+                uintptr_t p0 = reinterpret_cast<uintptr_t>(hit) & ~(page_sz - 1);
+                uintptr_t p1 = (reinterpret_cast<uintptr_t>(hit) + slen + page_sz) & ~(page_sz - 1);
+                mprotect(reinterpret_cast<void*>(p0), p1 - p0, PROT_READ | PROT_WRITE);
+                std::memcpy(hit, dst_s, dlen);
+                std::memset(hit + dlen, 0, slen - dlen);
+                total_hits++;
+            }
+            off++;
+        }
+    }
+    std::fclose(fp);
+    log("p5r str: patched %d strings from strings.tsv", total_hits);
+}
+
 
 constexpr int kTrophyCount = 53;
 constexpr int kAwardCount = 53;
@@ -705,6 +763,7 @@ void init(uint64_t main_base, uint64_t text_size) {
     }
 
     g_st.enabled = hooked_any || g_st.trophy_mask_addr || g_st.award_bits_addr;
+    apply_mod_string_patches(main_base, text_size);
     g_enabled.store(g_st.enabled, std::memory_order_release);
 }
 
